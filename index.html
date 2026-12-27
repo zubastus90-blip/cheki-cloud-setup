@@ -51,6 +51,10 @@
     .error { color: #9b2c2c; }
     a { color: #1d4f91; }
     #progress { white-space: pre-wrap; }
+    #back {
+      position: sticky;
+      bottom: 12px;
+    }
   </style>
 </head>
 <body>
@@ -116,11 +120,25 @@
           startBtn.disabled = true;
         }
       }
+      if (data.sha && !shaEl.value.trim()) {
+        shaEl.value = data.sha;
+      }
+    }
+
+    function looksLikeSha(text) {
+      const value = (text || '').toUpperCase();
+      return value.includes('SHA1') || value.includes('SHA-1') || value.includes('CHEKI-SHA');
     }
 
     async function pasteSha() {
       try {
-        shaEl.value = await navigator.clipboard.readText();
+        const text = await navigator.clipboard.readText();
+        if (!looksLikeSha(text)) {
+          errorEl.textContent = 'В буфере нет SHA. Нажмите в Чеки «Скопировать SHA» и вернитесь сюда.';
+          return;
+        }
+        shaEl.value = text;
+        errorEl.textContent = '';
       } catch (error) {
         errorEl.textContent = 'Не удалось прочитать буфер. Вставьте SHA вручную.';
       }
@@ -139,6 +157,7 @@
         payload = data.payload;
         backBtn.hidden = false;
         startBtn.disabled = false;
+        backBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     }
 
@@ -182,7 +201,6 @@
     retryBtn.onclick = start;
     backBtn.onclick = returnToApp;
     loadAccount();
-    pasteSha();
   </script>
 </body>
 </html>
