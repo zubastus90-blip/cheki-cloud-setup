@@ -100,9 +100,9 @@ def account_email() -> str:
 def ensure_assets():
     html = ROOT / "index.html"
     rules = ROOT / "firestore.rules"
-    if not html.exists():
+    if not html.exists() or html.read_text(encoding="utf-8") != INDEX_HTML:
         html.write_text(INDEX_HTML, encoding="utf-8")
-    if not rules.exists():
+    if not rules.exists() or rules.read_text(encoding="utf-8") != FIRESTORE_RULES:
         rules.write_text(FIRESTORE_RULES, encoding="utf-8")
 
 
@@ -216,22 +216,31 @@ def owns_active(token: str, pid: str) -> bool:
 
 def find_cheki_project(token: str):
     found = []
-    firebase = get(token, "https://firebase.googleapis.com/v1beta1/projects?pageSize=100", allow_404=True) or {}
-    for item in firebase.get("results") or []:
-        pid = item.get("projectId") or ""
-        if project_index(pid) and owns_active(token, pid):
-            found.append(pid)
-    search = get(token, "https://cloudresourcemanager.googleapis.com/v3/projects:search?pageSize=100", allow_404=True) or {}
-    for item in search.get("projects") or []:
-        pid = item.get("projectId") or ""
-        state = item.get("state") or ""
-        if project_index(pid) and state in ("", "ACTIVE"):
-            found.append(pid)
+    try:
+        firebase = get(token, "https://firebase.googleapis.com/v1beta1/projects?pageSize=100", allow_404=True) or {}
+        for item in firebase.get("results") or []:
+            pid = item.get("projectId") or ""
+            if project_index(pid) and owns_active(token, pid):
+                found.append(pid)
+    except SetupError:
+        pass
+    try:
+        search = get(token, "https://cloudresourcemanager.googleapis.com/v3/projects:search?pageSize=100", allow_404=True) or {}
+        for item in search.get("projects") or []:
+            pid = item.get("projectId") or ""
+            state = item.get("state") or ""
+            if project_index(pid) and state in ("", "ACTIVE"):
+                found.append(pid)
+    except SetupError:
+        pass
     if not found:
         for index in range(1, MAX_INDEX + 1):
             pid = project_id(index)
-            if owns_active(token, pid):
-                found.append(pid)
+            try:
+                if owns_active(token, pid):
+                    found.append(pid)
+            except SetupError:
+                pass
     unique = sorted(set(found), key=lambda value: project_index(value) or 999)
     return unique[0] if unique else None
 
@@ -461,6 +470,9 @@ def enable_google_sign_in(token: str, pid: str, email: str, force=False):
     if existing.get("clientId") and not force:
         return
     web_id = ensure_web_app(token, pid)
+    provider_config = {"publicDisplayName": "cheki"}
+    if email:
+        provider_config["customerSupportEmail"] = email
     operation = post(
         token,
         "https://firebase.googleapis.com/v1alpha/firebase:provisionFirebaseApp",
@@ -470,10 +482,7 @@ def enable_google_sign_in(token: str, pid: str, email: str, force=False):
             "webInput": {},
             "firebaseAuthInput": {
                 "googleSigninProviderMode": "PROVIDER_ENABLED",
-                "googleSigninProviderConfig": {
-                    "publicDisplayName": "cheki",
-                    "customerSupportEmail": email,
-                },
+                "googleSigninProviderConfig": provider_config,
             },
         },
     )
@@ -485,6 +494,62 @@ def enable_google_sign_in(token: str, pid: str, email: str, force=False):
     ) or {}
     if not created.get("clientId"):
         raise SetupError("Firebase не включил вход Google")
+
+
+def has_android_oauth(token: str, app_name: str) -> bool:
+    raw = get(token, f"https://firebase.googleapis.com/v1beta1/{app_name}/config", allow_404=True) or {}
+    contents = raw.get("configFileContents") or ""
+    return 1 in oauth_types(contents)
+
+
+def wait_for_android_oauth(token: str, app_name: str, attempts: int) -> bool:
+    for attempt in range(attempts):
+        if has_android_oauth(token, app_name):
+            return True
+        time.sleep(min(1.5 + attempt * 0.2, 4))
+    return has_android_oauth(token, app_name)
+
+
+def recreate_sha1(token: str, app_name: str, sha1: str):
+    if not sha1:
+        return
+    listed = get(token, f"https://firebase.googleapis.com/v1beta1/{app_name}/sha", allow_404=True) or {}
+    for item in listed.get("certificates") or []:
+        if (item.get("shaHash") or "").replace(":", "").lower() != sha1:
+            continue
+        name = item.get("name") or ""
+        if name:
+            try:
+                delete(token, f"https://firebase.googleapis.com/v1beta1/{name}")
+            except Exception:
+                pass
+    time.sleep(1.5)
+    post_sha(token, app_name, sha1, "SHA_1")
+
+
+def refresh_google_sign_in(token: str, pid: str, email: str):
+    try:
+        patch(
+            token,
+            f"https://identitytoolkit.googleapis.com/admin/v2/projects/{pid}/defaultSupportedIdpConfigs/google.com?updateMask=enabled",
+            {"enabled": False},
+        )
+    except Exception:
+        pass
+    time.sleep(1.5)
+    enable_google_sign_in(token, pid, email, force=True)
+
+
+def ensure_android_oauth(token: str, pid: str, app_name: str, email: str, sha1: str):
+    if has_android_oauth(token, app_name):
+        return
+    progress("Обновляем ключ входа Google")
+    recreate_sha1(token, app_name, sha1)
+    if wait_for_android_oauth(token, app_name, 4):
+        return
+    refresh_google_sign_in(token, pid, email)
+    if not wait_for_android_oauth(token, app_name, 8):
+        raise SetupError("Google ещё не создал ключ входа для этого приложения. Подождите и нажмите Повторить.")
 
 
 def decode_config(contents: str) -> dict:
@@ -657,12 +722,16 @@ def create_gemini_key(token: str, pid: str) -> str:
 
 
 def ensure_gemini_key(token: str, pid: str) -> str:
+    global QUOTA_PROJECT
     progress("Включаем Gemini")
+    previous_quota = QUOTA_PROJECT
+    QUOTA_PROJECT = None
     try:
+        enable_service(token, pid, "serviceusage.googleapis.com")
         enable_service(token, pid, "generativelanguage.googleapis.com")
         enable_service(token, pid, "apikeys.googleapis.com")
-    except Exception:
-        pass
+    finally:
+        QUOTA_PROJECT = previous_quota or pid
     progress("Ищем ключ Gemini")
     existing = find_gemini_key(token, pid)
     if existing:
@@ -684,9 +753,8 @@ def prepare_owner(token: str, email: str, sha_raw: str) -> dict:
     pid = find_cheki_project(token)
     if not pid:
         pid = create_cloud_project(token)
-    QUOTA_PROJECT = pid
-    add_firebase(token, pid)
     enable_services(token, pid)
+    add_firebase(token, pid)
     progress("Проверяем базу")
     if not has_database(token, pid):
         progress("Создаём базу")
@@ -705,6 +773,7 @@ def prepare_owner(token: str, email: str, sha_raw: str) -> dict:
     add_signing_sha(token, app_name, sha1, sha256)
     progress("Включаем вход Google")
     enable_google_sign_in(token, pid, email)
+    ensure_android_oauth(token, pid, app_name, email, sha1)
     progress("Получаем ключи проекта")
     config = ensure_live_api_key(token, pid, app_name)
     gemini = ensure_gemini_key(token, pid)
@@ -719,16 +788,21 @@ def prepare_owner(token: str, email: str, sha_raw: str) -> dict:
 
 
 def prepare_gemini(token: str) -> dict:
+    global QUOTA_PROJECT
     progress("Ищем проект ключа Gemini")
     pid = find_cheki_project(token)
     if not pid:
         pid = create_cloud_project(token)
         enable_services(token, pid)
+    else:
+        QUOTA_PROJECT = pid
     gemini = ensure_gemini_key(token, pid)
     return {"mode": "gemini", "geminiKey": gemini, "projectId": pid}
 
 
 def run_setup(mode: str, sha_raw: str):
+    global QUOTA_PROJECT
+    QUOTA_PROJECT = None
     set_state(running=True, progress="Готовим доступ Google", error="", payload="", needTerms=False, audienceUrl="", projectId="")
     log(f"Старт настройки: режим={mode}")
     try:
@@ -820,7 +894,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(dict(STATE))
 
 
-INDEX_HTML = '<!DOCTYPE html>\n<html lang="ru">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <title>Подготовка облака Чеки</title>\n  <style>\n    :root { color-scheme: light; }\n    body {\n      margin: 0;\n      font-family: sans-serif;\n      background: #f6f3ee;\n      color: #1d1b16;\n    }\n    main {\n      max-width: 520px;\n      margin: 0 auto;\n      padding: 20px 16px 40px;\n    }\n    h1 { font-size: 1.6rem; margin: 0 0 12px; }\n    p, label { font-size: 1.05rem; line-height: 1.4; }\n    .card {\n      background: #fff;\n      border-radius: 16px;\n      padding: 16px;\n      margin: 12px 0;\n      box-shadow: 0 1px 4px rgba(0,0,0,.08);\n    }\n    .muted { color: #5c574c; }\n    input, textarea, select {\n      width: 100%;\n      box-sizing: border-box;\n      font-size: 1rem;\n      padding: 12px;\n      margin-top: 6px;\n      border: 1px solid #c9c2b4;\n      border-radius: 10px;\n    }\n    button {\n      width: 100%;\n      font-size: 1.15rem;\n      padding: 16px;\n      margin-top: 12px;\n      border: 0;\n      border-radius: 12px;\n      background: #2f6f4e;\n      color: #fff;\n    }\n    button.secondary { background: #ece7dc; color: #1d1b16; }\n    button:disabled { opacity: .55; }\n    .error { color: #9b2c2c; }\n    a { color: #1d4f91; }\n    #progress { white-space: pre-wrap; }\n    #back {\n      position: sticky;\n      bottom: 12px;\n    }\n  </style>\n</head>\n<body>\n  <main>\n    <h1>Подготовка облака</h1>\n    <p class="muted">Эта страница создаёт базу Firebase и ключ Gemini в вашем аккаунте Google. Приложение Чеки само облако не создаёт.</p>\n\n    <div class="card">\n      <div>Аккаунт Cloud Shell</div>\n      <strong id="account">Проверяем…</strong>\n      <p class="muted" id="expected">Почта должна совпадать с почтой, выбранной в Чеки.</p>\n    </div>\n\n    <div class="card">\n      <label>Режим\n        <select id="mode">\n          <option value="owner">Владелец: база семьи и ключ Gemini</option>\n          <option value="gemini">Второй телефон: только ключ Gemini</option>\n        </select>\n      </label>\n      <label>SHA-1 и SHA-256 из приложения\n        <textarea id="sha" rows="4" placeholder="Вставьте текст из буфера Чеки"></textarea>\n      </label>\n      <button id="paste" class="secondary" type="button">Вставить из буфера</button>\n      <button id="start" type="button">Подготовить облако</button>\n      <p id="progress" class="muted"></p>\n      <p id="error" class="error"></p>\n      <p id="terms" hidden>\n        Firebase просит принять условия.\n        <a href="https://firebase.google.com/terms" target="_blank" rel="noopener">Открыть условия Firebase</a>\n      </p>\n      <p id="audience" hidden>\n        Опубликуйте доступ Google, иначе вход может отозваться через 7 дней.\n        <a id="audienceLink" href="#" target="_blank" rel="noopener">Открыть Audience</a>\n      </p>\n      <button id="retry" class="secondary" type="button" hidden>Повторить</button>\n      <button id="back" type="button" hidden>Вернуться в приложение</button>\n    </div>\n  </main>\n  <script>\n    const accountEl = document.getElementById(\'account\');\n    const modeEl = document.getElementById(\'mode\');\n    const shaEl = document.getElementById(\'sha\');\n    const progressEl = document.getElementById(\'progress\');\n    const errorEl = document.getElementById(\'error\');\n    const termsEl = document.getElementById(\'terms\');\n    const audienceEl = document.getElementById(\'audience\');\n    const audienceLink = document.getElementById(\'audienceLink\');\n    const startBtn = document.getElementById(\'start\');\n    const retryBtn = document.getElementById(\'retry\');\n    const backBtn = document.getElementById(\'back\');\n    let payload = \'\';\n    let timer = null;\n\n    async function loadAccount() {\n      const response = await fetch(\'/api/account\');\n      const data = await response.json();\n      accountEl.textContent = data.account || \'Не удалось узнать почту\';\n      if (data.expected) {\n        document.getElementById(\'expected\').textContent = \'В Чеки выбрана почта \' + data.expected;\n        if (data.account && data.account.toLowerCase() !== data.expected.toLowerCase()) {\n          errorEl.textContent = \'Cloud Shell открыт другой почтой. Вернитесь в Чеки и откройте Cloud Shell снова.\';\n          startBtn.disabled = true;\n        }\n      }\n      if (data.sha && !shaEl.value.trim()) {\n        shaEl.value = data.sha;\n      }\n    }\n\n    function looksLikeSha(text) {\n      const value = (text || \'\').toUpperCase();\n      return value.includes(\'SHA1\') || value.includes(\'SHA-1\') || value.includes(\'CHEKI-SHA\');\n    }\n\n    async function pasteSha() {\n      try {\n        const text = await navigator.clipboard.readText();\n        if (!looksLikeSha(text)) {\n          errorEl.textContent = \'В буфере нет SHA. Нажмите в Чеки «Скопировать SHA» и вернитесь сюда.\';\n          return;\n        }\n        shaEl.value = text;\n        errorEl.textContent = \'\';\n      } catch (error) {\n        errorEl.textContent = \'Не удалось прочитать буфер. Вставьте SHA вручную.\';\n      }\n    }\n\n    function showStatus(data) {\n      progressEl.textContent = data.progress || \'\';\n      errorEl.textContent = data.error || \'\';\n      termsEl.hidden = !data.needTerms;\n      retryBtn.hidden = !(data.needTerms || data.error);\n      if (data.audienceUrl) {\n        audienceEl.hidden = false;\n        audienceLink.href = data.audienceUrl;\n      }\n      if (data.payload) {\n        payload = data.payload;\n        backBtn.hidden = false;\n        startBtn.disabled = false;\n        backBtn.scrollIntoView({ behavior: \'smooth\', block: \'center\' });\n      }\n    }\n\n    async function poll() {\n      const response = await fetch(\'/api/status\');\n      const data = await response.json();\n      showStatus(data);\n      if (data.running) {\n        timer = setTimeout(poll, 1000);\n      } else {\n        startBtn.disabled = false;\n      }\n    }\n\n    async function start() {\n      errorEl.textContent = \'\';\n      startBtn.disabled = true;\n      backBtn.hidden = true;\n      const response = await fetch(\'/api/start\', {\n        method: \'POST\',\n        headers: { \'Content-Type\': \'application/json\' },\n        body: JSON.stringify({ mode: modeEl.value, sha: shaEl.value }),\n      });\n      const data = await response.json();\n      showStatus(data);\n      poll();\n    }\n\n    async function returnToApp() {\n      if (!payload) return;\n      try {\n        await navigator.clipboard.writeText(payload);\n      } catch (error) {\n        errorEl.textContent = \'Скопируйте код вручную: \' + payload;\n      }\n      window.location.href = \'cheki://setup\';\n    }\n\n    document.getElementById(\'paste\').onclick = pasteSha;\n    startBtn.onclick = start;\n    retryBtn.onclick = start;\n    backBtn.onclick = returnToApp;\n    loadAccount();\n  </script>\n</body>\n</html>\n'
+INDEX_HTML = '<!DOCTYPE html>\n<html lang="ru">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <title>Подготовка облака Чеки</title>\n  <style>\n    :root { color-scheme: light; }\n    body {\n      margin: 0;\n      font-family: sans-serif;\n      background: #f6f3ee;\n      color: #1d1b16;\n    }\n    main {\n      max-width: 520px;\n      margin: 0 auto;\n      padding: 20px 16px 40px;\n    }\n    h1 { font-size: 1.6rem; margin: 0 0 12px; }\n    p, label { font-size: 1.05rem; line-height: 1.4; }\n    .card {\n      background: #fff;\n      border-radius: 16px;\n      padding: 16px;\n      margin: 12px 0;\n      box-shadow: 0 1px 4px rgba(0,0,0,.08);\n    }\n    .muted { color: #5c574c; }\n    input, textarea, select {\n      width: 100%;\n      box-sizing: border-box;\n      font-size: 1rem;\n      padding: 12px;\n      margin-top: 6px;\n      border: 1px solid #c9c2b4;\n      border-radius: 10px;\n    }\n    button {\n      width: 100%;\n      font-size: 1.15rem;\n      padding: 16px;\n      margin-top: 12px;\n      border: 0;\n      border-radius: 12px;\n      background: #2f6f4e;\n      color: #fff;\n    }\n    button.secondary { background: #ece7dc; color: #1d1b16; }\n    button:disabled { opacity: .55; }\n    .error { color: #9b2c2c; }\n    a { color: #1d4f91; }\n    #progress { white-space: pre-wrap; }\n    #back {\n      position: sticky;\n      bottom: 12px;\n    }\n  </style>\n</head>\n<body>\n  <main>\n    <h1>Подготовка облака</h1>\n    <p class="muted">Эта страница создаёт базу Firebase и ключ Gemini в вашем аккаунте Google. Приложение Чеки само облако не создаёт.</p>\n\n    <div class="card">\n      <div>Аккаунт Cloud Shell</div>\n      <strong id="account">Проверяем…</strong>\n      <p class="muted" id="expected">Почта должна совпадать с почтой, выбранной в Чеки.</p>\n    </div>\n\n    <div class="card">\n      <label>Режим\n        <select id="mode">\n          <option value="owner">Владелец: база семьи и ключ Gemini</option>\n          <option value="gemini">Второй телефон: только ключ Gemini</option>\n        </select>\n      </label>\n      <label>SHA-1 и SHA-256 из приложения\n        <textarea id="sha" rows="4" placeholder="Вставьте текст из буфера Чеки"></textarea>\n      </label>\n      <button id="paste" class="secondary" type="button">Вставить из буфера</button>\n      <button id="start" type="button">Подготовить облако</button>\n      <p id="progress" class="muted"></p>\n      <p id="error" class="error"></p>\n      <p id="terms" hidden>\n        Firebase просит принять условия.\n        <a href="https://firebase.google.com/terms" target="_blank" rel="noopener">Открыть условия Firebase</a>\n      </p>\n      <p id="audience" hidden>\n        Опубликуйте доступ Google, иначе вход может отозваться через 7 дней.\n        <a id="audienceLink" href="#" target="_blank" rel="noopener">Открыть Audience</a>\n      </p>\n      <button id="retry" class="secondary" type="button" hidden>Повторить</button>\n      <button id="back" type="button" hidden>Вернуться в приложение</button>\n    </div>\n  </main>\n  <script>\n    const accountEl = document.getElementById(\'account\');\n    const modeEl = document.getElementById(\'mode\');\n    const shaEl = document.getElementById(\'sha\');\n    const progressEl = document.getElementById(\'progress\');\n    const errorEl = document.getElementById(\'error\');\n    const termsEl = document.getElementById(\'terms\');\n    const audienceEl = document.getElementById(\'audience\');\n    const audienceLink = document.getElementById(\'audienceLink\');\n    const startBtn = document.getElementById(\'start\');\n    const retryBtn = document.getElementById(\'retry\');\n    const backBtn = document.getElementById(\'back\');\n    let payload = \'\';\n    let timer = null;\n    let pollFailures = 0;\n\n    async function loadAccount() {\n      try {\n        const response = await fetch(\'/api/account\');\n        const data = await response.json();\n        accountEl.textContent = data.account || \'Не удалось узнать почту\';\n        if (data.expected) {\n          document.getElementById(\'expected\').textContent = \'В Чеки выбрана почта \' + data.expected;\n          if (data.account && data.account.toLowerCase() !== data.expected.toLowerCase()) {\n            errorEl.textContent = \'Cloud Shell открыт другой почтой. Вернитесь в Чеки и откройте Cloud Shell снова.\';\n            startBtn.disabled = true;\n          }\n        }\n        if (data.sha && !shaEl.value.trim()) {\n          shaEl.value = data.sha;\n        }\n      } catch (error) {\n        accountEl.textContent = \'Ошибка соединения со страницей\';\n      }\n    }\n\n    function looksLikeSha(text) {\n      const value = (text || \'\').toUpperCase();\n      return value.includes(\'SHA1\') || value.includes(\'SHA-1\') || value.includes(\'CHEKI-SHA\');\n    }\n\n    async function pasteSha() {\n      try {\n        const text = await navigator.clipboard.readText();\n        if (!looksLikeSha(text)) {\n          errorEl.textContent = \'В буфере нет SHA. Нажмите в Чеки «Скопировать SHA» и вернитесь сюда.\';\n          return;\n        }\n        shaEl.value = text;\n        errorEl.textContent = \'\';\n      } catch (error) {\n        errorEl.textContent = \'Не удалось прочитать буфер. Вставьте SHA вручную.\';\n      }\n    }\n\n    function showStatus(data) {\n      progressEl.textContent = data.progress || \'\';\n      errorEl.textContent = data.error || \'\';\n      termsEl.hidden = !data.needTerms;\n      retryBtn.hidden = !(data.needTerms || data.error);\n      if (data.audienceUrl) {\n        audienceEl.hidden = false;\n        audienceLink.href = data.audienceUrl;\n      }\n      if (data.payload) {\n        payload = data.payload;\n        backBtn.hidden = false;\n        startBtn.disabled = false;\n        backBtn.scrollIntoView({ behavior: \'smooth\', block: \'center\' });\n      }\n    }\n\n    async function poll() {\n      try {\n        const response = await fetch(\'/api/status\');\n        if (!response.ok) {\n          throw new Error(\'HTTP \' + response.status);\n        }\n        const data = await response.json();\n        pollFailures = 0;\n        showStatus(data);\n        if (data.running) {\n          timer = setTimeout(poll, 1000);\n        } else {\n          startBtn.disabled = false;\n        }\n      } catch (error) {\n        pollFailures += 1;\n        if (pollFailures <= 3) {\n          timer = setTimeout(poll, 2000);\n          return;\n        }\n        errorEl.textContent = \'Потеряна связь со страницей настройки. Нажмите «Повторить».\';\n        retryBtn.hidden = false;\n        startBtn.disabled = false;\n      }\n    }\n\n    async function start() {\n      if (timer) {\n        clearTimeout(timer);\n        timer = null;\n      }\n      pollFailures = 0;\n      errorEl.textContent = \'\';\n      startBtn.disabled = true;\n      retryBtn.hidden = true;\n      backBtn.hidden = true;\n      try {\n        const response = await fetch(\'/api/start\', {\n          method: \'POST\',\n          headers: { \'Content-Type\': \'application/json\' },\n          body: JSON.stringify({ mode: modeEl.value, sha: shaEl.value }),\n        });\n        if (!response.ok) {\n          throw new Error(\'HTTP \' + response.status);\n        }\n        const data = await response.json();\n        showStatus(data);\n        poll();\n      } catch (error) {\n        errorEl.textContent = \'Не удалось запустить настройку. Проверьте Cloud Shell и нажмите «Повторить».\';\n        retryBtn.hidden = false;\n        startBtn.disabled = false;\n      }\n    }\n\n    async function returnToApp() {\n      if (!payload) return;\n      try {\n        await navigator.clipboard.writeText(payload);\n        window.location.href = \'cheki://setup\';\n      } catch (error) {\n        errorEl.textContent = \'Не удалось скопировать автоматически. Скопируйте код вручную и вставьте в Чеки: \' + payload;\n      }\n    }\n\n    document.getElementById(\'paste\').onclick = pasteSha;\n    startBtn.onclick = start;\n    retryBtn.onclick = start;\n    backBtn.onclick = returnToApp;\n    loadAccount();\n  </script>\n</body>\n</html>\n'
 
 FIRESTORE_RULES = "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    function signedIn() {\n      return request.auth != null;\n    }\n\n    function familyData(familyId) {\n      return get(/databases/$(database)/documents/families/$(familyId)).data;\n    }\n\n    function isMember(familyId) {\n      return signedIn()\n        && request.auth.uid in familyData(familyId).memberUids;\n    }\n\n    function isJoiningSelf() {\n      return signedIn()\n        && resource.data.memberUids is list\n        && request.resource.data.memberUids is list\n        && !(request.auth.uid in resource.data.memberUids)\n        && request.auth.uid in request.resource.data.memberUids\n        && request.resource.data.memberUids.hasAll(resource.data.memberUids)\n        && request.resource.data.memberUids.size() == resource.data.memberUids.size() + 1\n        && request.resource.data.ownerUid == resource.data.ownerUid\n        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids']);\n    }\n\n    match /families/{familyId} {\n      allow get: if signedIn();\n      allow list: if signedIn() && request.auth.uid in resource.data.memberUids;\n      allow create: if signedIn()\n        && request.resource.data.ownerUid == request.auth.uid\n        && request.resource.data.memberUids is list\n        && request.resource.data.memberUids.size() == 1\n        && request.auth.uid in request.resource.data.memberUids;\n      allow update: if (signedIn() && request.auth.uid in resource.data.memberUids)\n        || isJoiningSelf();\n      allow delete: if false;\n    }\n\n    match /families/{familyId}/{document=**} {\n      allow read, write: if isMember(familyId);\n    }\n\n    match /invites/{code} {\n      allow read: if signedIn();\n      allow create: if signedIn()\n        && request.resource.data.createdBy == request.auth.uid\n        && request.resource.data.familyId is string\n        && isMember(request.resource.data.familyId);\n      allow update, delete: if false;\n    }\n\n    match /users/{uid} {\n      allow read, write: if signedIn() && request.auth.uid == uid;\n    }\n  }\n}\n"
 
