@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -64,12 +65,21 @@ def progress(text: str):
 
 
 def gcloud(*args: str) -> str:
-    result = subprocess.run(
-        ["gcloud", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["gcloud", *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError as error:
+        raise SetupError(
+            "В Cloud Shell нет команды gcloud. Откройте обычный Cloud Shell, не Ephemeral Mode."
+        ) from error
+    except OSError as error:
+        raise SetupError(f"Не удалось запустить gcloud: {error}") from error
     if result.returncode != 0:
         raise SetupError((result.stderr or result.stdout or "gcloud error").strip())
     return (result.stdout or "").strip()
@@ -83,18 +93,21 @@ def expected_sha() -> str:
     return (os.environ.get("CHEKI_SHA") or "").strip()
 
 
-def preview_url() -> str:
+def preview_url(port: int = PORT) -> str:
     host = (os.environ.get("WEB_HOST") or "").strip()
     if not host:
         return ""
-    return f"https://{PORT}-{host}"
+    return f"https://{port}-{host}"
 
 
 def account_email() -> str:
     try:
-        return gcloud("config", "get-value", "account")
+        value = gcloud("config", "get-value", "account")
     except SetupError:
         return ""
+    if value.lower() in ("", "(unset)", "unset", "none"):
+        return ""
+    return value
 
 
 def ensure_assets():
@@ -898,20 +911,71 @@ INDEX_HTML = '<!DOCTYPE html>\n<html lang="ru">\n<head>\n  <meta charset="utf-8"
 
 FIRESTORE_RULES = "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    function signedIn() {\n      return request.auth != null;\n    }\n\n    function familyData(familyId) {\n      return get(/databases/$(database)/documents/families/$(familyId)).data;\n    }\n\n    function isMember(familyId) {\n      return signedIn()\n        && request.auth.uid in familyData(familyId).memberUids;\n    }\n\n    function isJoiningSelf() {\n      return signedIn()\n        && resource.data.memberUids is list\n        && request.resource.data.memberUids is list\n        && !(request.auth.uid in resource.data.memberUids)\n        && request.auth.uid in request.resource.data.memberUids\n        && request.resource.data.memberUids.hasAll(resource.data.memberUids)\n        && request.resource.data.memberUids.size() == resource.data.memberUids.size() + 1\n        && request.resource.data.ownerUid == resource.data.ownerUid\n        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids']);\n    }\n\n    match /families/{familyId} {\n      allow get: if signedIn();\n      allow list: if signedIn() && request.auth.uid in resource.data.memberUids;\n      allow create: if signedIn()\n        && request.resource.data.ownerUid == request.auth.uid\n        && request.resource.data.memberUids is list\n        && request.resource.data.memberUids.size() == 1\n        && request.auth.uid in request.resource.data.memberUids;\n      allow update: if (signedIn() && request.auth.uid in resource.data.memberUids)\n        || isJoiningSelf();\n      allow delete: if false;\n    }\n\n    match /families/{familyId}/{document=**} {\n      allow read, write: if isMember(familyId);\n    }\n\n    match /invites/{code} {\n      allow read: if signedIn();\n      allow create: if signedIn()\n        && request.resource.data.createdBy == request.auth.uid\n        && request.resource.data.familyId is string\n        && isMember(request.resource.data.familyId);\n      allow update, delete: if false;\n    }\n\n    match /users/{uid} {\n      allow read, write: if signedIn() && request.auth.uid == uid;\n    }\n  }\n}\n"
 
+def ensure_output():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def page_alive(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as response:
+            body = json.loads(response.read().decode("utf-8") or "{}")
+    except Exception:
+        return False
+    return "running" in body and "progress" in body
+
+
+def start_server():
+    for port in range(PORT, PORT + 10):
+        if page_alive(port):
+            return None, port
+        try:
+            return ThreadingHTTPServer(("0.0.0.0", port), Handler), port
+        except OSError:
+            continue
+    raise SetupError(
+        f"Порты {PORT}-{PORT + 9} заняты. Закройте лишние процессы в Cloud Shell и запустите команду снова."
+    )
+
+
+def print_link(port: int):
+    url = preview_url(port)
+    if url:
+        print("Откройте ссылку:")
+        print(url)
+    if port != PORT:
+        print(f"Страница работает на порту {port}. В Web Preview выберите порт {port}.")
+    else:
+        print("Или нажмите Web Preview и выберите порт 8080.")
+    print("После подготовки облака нажмите «Вернуться в приложение».")
+
+
 def main():
-    ensure_assets()
-    os.chdir(ROOT)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    ensure_output()
+    os.environ.setdefault("CLOUDSDK_CORE_DISABLE_PROMPTS", "1")
+    try:
+        ensure_assets()
+        os.chdir(ROOT)
+        server, port = start_server()
+    except SetupError as error:
+        print(f"[cheki] Ошибка запуска: {error}", flush=True)
+        raise SystemExit(1)
+    except OSError as error:
+        print(f"[cheki] Ошибка запуска: {error}", flush=True)
+        raise SystemExit(1)
+    if server is None:
+        log("Страница настройки уже запущена в этом Cloud Shell.")
+        log("Если скрипт обновлялся, остановите старый запуск (Ctrl+C) и повторите команду.")
+        print_link(port)
+        return
     log("Страница настройки готова.")
     log(f"Аккаунт: {account_email() or 'неизвестен'}")
     log(f"Ожидаемая почта: {expected_email() or 'не задана'}")
     log(f"SHA из Чеки: {'есть' if expected_sha() else 'нет'}")
-    url = preview_url()
-    if url:
-        print("Откройте ссылку:")
-        print(url)
-    print("Или нажмите Web Preview и выберите порт 8080.")
-    print("После подготовки облака нажмите «Вернуться в приложение».")
+    print_link(port)
     server.serve_forever()
 
 

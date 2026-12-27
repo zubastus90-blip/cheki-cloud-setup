@@ -108,20 +108,25 @@
     const backBtn = document.getElementById('back');
     let payload = '';
     let timer = null;
+    let pollFailures = 0;
 
     async function loadAccount() {
-      const response = await fetch('/api/account');
-      const data = await response.json();
-      accountEl.textContent = data.account || 'Не удалось узнать почту';
-      if (data.expected) {
-        document.getElementById('expected').textContent = 'В Чеки выбрана почта ' + data.expected;
-        if (data.account && data.account.toLowerCase() !== data.expected.toLowerCase()) {
-          errorEl.textContent = 'Cloud Shell открыт другой почтой. Вернитесь в Чеки и откройте Cloud Shell снова.';
-          startBtn.disabled = true;
+      try {
+        const response = await fetch('/api/account');
+        const data = await response.json();
+        accountEl.textContent = data.account || 'Не удалось узнать почту';
+        if (data.expected) {
+          document.getElementById('expected').textContent = 'В Чеки выбрана почта ' + data.expected;
+          if (data.account && data.account.toLowerCase() !== data.expected.toLowerCase()) {
+            errorEl.textContent = 'Cloud Shell открыт другой почтой. Вернитесь в Чеки и откройте Cloud Shell снова.';
+            startBtn.disabled = true;
+          }
         }
-      }
-      if (data.sha && !shaEl.value.trim()) {
-        shaEl.value = data.sha;
+        if (data.sha && !shaEl.value.trim()) {
+          shaEl.value = data.sha;
+        }
+      } catch (error) {
+        accountEl.textContent = 'Ошибка соединения со страницей';
       }
     }
 
@@ -162,38 +167,68 @@
     }
 
     async function poll() {
-      const response = await fetch('/api/status');
-      const data = await response.json();
-      showStatus(data);
-      if (data.running) {
-        timer = setTimeout(poll, 1000);
-      } else {
+      try {
+        const response = await fetch('/api/status');
+        if (!response.ok) {
+          throw new Error('HTTP ' + response.status);
+        }
+        const data = await response.json();
+        pollFailures = 0;
+        showStatus(data);
+        if (data.running) {
+          timer = setTimeout(poll, 1000);
+        } else {
+          startBtn.disabled = false;
+        }
+      } catch (error) {
+        pollFailures += 1;
+        if (pollFailures <= 3) {
+          timer = setTimeout(poll, 2000);
+          return;
+        }
+        errorEl.textContent = 'Потеряна связь со страницей настройки. Нажмите «Повторить».';
+        retryBtn.hidden = false;
         startBtn.disabled = false;
       }
     }
 
     async function start() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      pollFailures = 0;
       errorEl.textContent = '';
       startBtn.disabled = true;
+      retryBtn.hidden = true;
       backBtn.hidden = true;
-      const response = await fetch('/api/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: modeEl.value, sha: shaEl.value }),
-      });
-      const data = await response.json();
-      showStatus(data);
-      poll();
+      try {
+        const response = await fetch('/api/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: modeEl.value, sha: shaEl.value }),
+        });
+        if (!response.ok) {
+          throw new Error('HTTP ' + response.status);
+        }
+        const data = await response.json();
+        showStatus(data);
+        poll();
+      } catch (error) {
+        errorEl.textContent = 'Не удалось запустить настройку. Проверьте Cloud Shell и нажмите «Повторить».';
+        retryBtn.hidden = false;
+        startBtn.disabled = false;
+      }
     }
 
     async function returnToApp() {
       if (!payload) return;
       try {
         await navigator.clipboard.writeText(payload);
+        window.location.href = 'cheki://setup';
       } catch (error) {
-        errorEl.textContent = 'Скопируйте код вручную: ' + payload;
+        errorEl.textContent = 'Не удалось скопировать автоматически. Скопируйте код вручную и вставьте в Чеки: ' + payload;
       }
-      window.location.href = 'cheki://setup';
     }
 
     document.getElementById('paste').onclick = pasteSha;
