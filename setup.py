@@ -54,7 +54,12 @@ def set_state(**kwargs):
         STATE.update(kwargs)
 
 
+def log(text: str):
+    print(f"[cheki] {text}", flush=True)
+
+
 def progress(text: str):
+    log(text)
     set_state(progress=text)
 
 
@@ -725,10 +730,13 @@ def prepare_gemini(token: str) -> dict:
 
 def run_setup(mode: str, sha_raw: str):
     set_state(running=True, progress="Готовим доступ Google", error="", payload="", needTerms=False, audienceUrl="", projectId="")
+    log(f"Старт настройки: режим={mode}")
     try:
         token = access_token()
         email = account_email()
         wanted = expected_email()
+        log(f"Аккаунт Cloud Shell: {email or 'неизвестен'}")
+        log(f"Почта из Чеки: {wanted or 'не задана'}")
         if wanted and email and wanted.lower() != email.lower():
             raise SetupError(
                 f"Cloud Shell открыт как {email}, а в Чеки выбрана почта {wanted}. Выйдите из другой почты и откройте Cloud Shell снова."
@@ -739,18 +747,23 @@ def run_setup(mode: str, sha_raw: str):
             result = prepare_owner(token, email, sha_raw or expected_sha())
         project = result.get("projectId") or ""
         audience = f"https://console.cloud.google.com/auth/audience?project={project}" if project else ""
+        payload = encode_payload(result)
+        log(f"Облако готово: project={project or '-'} payload={payload[:24]}...")
         set_state(
             running=False,
             progress="Облако готово. Нажмите «Вернуться в приложение».",
-            payload=encode_payload(result),
+            payload=payload,
             audienceUrl=audience,
             projectId=project,
         )
     except SetupError as error:
+        log(f"Ошибка настройки: {error}")
         set_state(running=False, error=str(error), needTerms=error.need_terms, progress="")
     except FileExistsError:
+        log("Ошибка настройки: облако уже частично создано")
         set_state(running=False, error="Облако уже частично создано. Нажмите Повторить.", progress="")
     except Exception as error:
+        log(f"Ошибка настройки: {error}")
         set_state(running=False, error=str(error), progress="")
 
 
@@ -815,7 +828,10 @@ def main():
     ensure_assets()
     os.chdir(ROOT)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print("Страница настройки готова.")
+    log("Страница настройки готова.")
+    log(f"Аккаунт: {account_email() or 'неизвестен'}")
+    log(f"Ожидаемая почта: {expected_email() or 'не задана'}")
+    log(f"SHA из Чеки: {'есть' if expected_sha() else 'нет'}")
     url = preview_url()
     if url:
         print("Откройте ссылку:")
