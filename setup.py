@@ -120,9 +120,19 @@ def ensure_assets():
 
 
 def access_token() -> str:
-    token = gcloud("auth", "print-access-token")
+    try:
+        token = gcloud("auth", "print-access-token")
+    except SetupError as error:
+        detail = str(error).strip()
+        hint = (
+            "Если в шапке Cloud Shell виден бейдж EPHEMERAL, откройте Cloud Shell из Чеки заново: "
+            "для доступа Google нужен обычный режим."
+        )
+        if detail:
+            raise SetupError(f"Cloud Shell не выдал доступ Google: {detail}. {hint}") from error
+        raise SetupError(f"Cloud Shell не выдал доступ Google. Подтвердите Authorize и повторите. {hint}") from error
     if not token:
-        raise SetupError("Cloud Shell не выдал доступ Google. Подтвердите авторизацию и повторите.")
+        raise SetupError("Cloud Shell не выдал доступ Google. Подтвердите Authorize и повторите.")
     return token
 
 
