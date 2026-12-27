@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Подготовка облака Чеки</title>
+  <style>
+    :root { color-scheme: light; }
+    body {
+      margin: 0;
+      font-family: sans-serif;
+      background: #f6f3ee;
+      color: #1d1b16;
+    }
+    main {
+      max-width: 520px;
+      margin: 0 auto;
+      padding: 20px 16px 40px;
+    }
+    h1 { font-size: 1.6rem; margin: 0 0 12px; }
+    p, label { font-size: 1.05rem; line-height: 1.4; }
+    .card {
+      background: #fff;
+      border-radius: 16px;
+      padding: 16px;
+      margin: 12px 0;
+      box-shadow: 0 1px 4px rgba(0,0,0,.08);
+    }
+    .muted { color: #5c574c; }
+    input, textarea, select {
+      width: 100%;
+      box-sizing: border-box;
+      font-size: 1rem;
+      padding: 12px;
+      margin-top: 6px;
+      border: 1px solid #c9c2b4;
+      border-radius: 10px;
+    }
+    button {
+      width: 100%;
+      font-size: 1.15rem;
+      padding: 16px;
+      margin-top: 12px;
+      border: 0;
+      border-radius: 12px;
+      background: #2f6f4e;
+      color: #fff;
+    }
+    button.secondary { background: #ece7dc; color: #1d1b16; }
+    button:disabled { opacity: .55; }
+    .error { color: #9b2c2c; }
+    a { color: #1d4f91; }
+    #progress { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Подготовка облака</h1>
+    <p class="muted">Эта страница создаёт базу Firebase и ключ Gemini в вашем аккаунте Google. Приложение Чеки само облако не создаёт.</p>
+
+    <div class="card">
+      <div>Аккаунт Cloud Shell</div>
+      <strong id="account">Проверяем…</strong>
+      <p class="muted" id="expected">Почта должна совпадать с почтой, выбранной в Чеки.</p>
+    </div>
+
+    <div class="card">
+      <label>Режим
+        <select id="mode">
+          <option value="owner">Владелец: база семьи и ключ Gemini</option>
+          <option value="gemini">Второй телефон: только ключ Gemini</option>
+        </select>
+      </label>
+      <label>SHA-1 и SHA-256 из приложения
+        <textarea id="sha" rows="4" placeholder="Вставьте текст из буфера Чеки"></textarea>
+      </label>
+      <button id="paste" class="secondary" type="button">Вставить из буфера</button>
+      <button id="start" type="button">Подготовить облако</button>
+      <p id="progress" class="muted"></p>
+      <p id="error" class="error"></p>
+      <p id="terms" hidden>
+        Firebase просит принять условия.
+        <a href="https://firebase.google.com/terms" target="_blank" rel="noopener">Открыть условия Firebase</a>
+      </p>
+      <p id="audience" hidden>
+        Опубликуйте доступ Google, иначе вход может отозваться через 7 дней.
+        <a id="audienceLink" href="#" target="_blank" rel="noopener">Открыть Audience</a>
+      </p>
+      <button id="retry" class="secondary" type="button" hidden>Повторить</button>
+      <button id="back" type="button" hidden>Вернуться в приложение</button>
+    </div>
+  </main>
+  <script>
+    const accountEl = document.getElementById('account');
+    const modeEl = document.getElementById('mode');
+    const shaEl = document.getElementById('sha');
+    const progressEl = document.getElementById('progress');
+    const errorEl = document.getElementById('error');
+    const termsEl = document.getElementById('terms');
+    const audienceEl = document.getElementById('audience');
+    const audienceLink = document.getElementById('audienceLink');
+    const startBtn = document.getElementById('start');
+    const retryBtn = document.getElementById('retry');
+    const backBtn = document.getElementById('back');
+    let payload = '';
+    let timer = null;
+
+    async function loadAccount() {
+      const response = await fetch('/api/account');
+      const data = await response.json();
+      accountEl.textContent = data.account || 'Не удалось узнать почту';
+      if (data.expected) {
+        document.getElementById('expected').textContent = 'В Чеки выбрана почта ' + data.expected;
+        if (data.account && data.account.toLowerCase() !== data.expected.toLowerCase()) {
+          errorEl.textContent = 'Cloud Shell открыт другой почтой. Вернитесь в Чеки и откройте Cloud Shell снова.';
+          startBtn.disabled = true;
+        }
+      }
+    }
+
+    async function pasteSha() {
+      try {
+        shaEl.value = await navigator.clipboard.readText();
+      } catch (error) {
+        errorEl.textContent = 'Не удалось прочитать буфер. Вставьте SHA вручную.';
+      }
+    }
+
+    function showStatus(data) {
+      progressEl.textContent = data.progress || '';
+      errorEl.textContent = data.error || '';
+      termsEl.hidden = !data.needTerms;
+      retryBtn.hidden = !(data.needTerms || data.error);
+      if (data.audienceUrl) {
+        audienceEl.hidden = false;
+        audienceLink.href = data.audienceUrl;
+      }
+      if (data.payload) {
+        payload = data.payload;
+        backBtn.hidden = false;
+        startBtn.disabled = false;
+      }
+    }
+
+    async function poll() {
+      const response = await fetch('/api/status');
+      const data = await response.json();
+      showStatus(data);
+      if (data.running) {
+        timer = setTimeout(poll, 1000);
+      } else {
+        startBtn.disabled = false;
+      }
+    }
+
+    async function start() {
+      errorEl.textContent = '';
+      startBtn.disabled = true;
+      backBtn.hidden = true;
+      const response = await fetch('/api/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: modeEl.value, sha: shaEl.value }),
+      });
+      const data = await response.json();
+      showStatus(data);
+      poll();
+    }
+
+    async function returnToApp() {
+      if (!payload) return;
+      try {
+        await navigator.clipboard.writeText(payload);
+      } catch (error) {
+        errorEl.textContent = 'Скопируйте код вручную: ' + payload;
+      }
+      window.location.href = 'cheki://setup';
+    }
+
+    document.getElementById('paste').onclick = pasteSha;
+    startBtn.onclick = start;
+    retryBtn.onclick = start;
+    backBtn.onclick = returnToApp;
+    loadAccount();
+    pasteSha();
+  </script>
+</body>
+</html>
